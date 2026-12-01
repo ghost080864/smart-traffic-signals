@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Smart Traffic: RL Signals + Ambulance Preemption</title>
+<style>
+:root{--bg:#f4f6f5;--card:#fff;--tx:#14201a;--mu:#5b6b62;--ac:#16a34a;--bd:#d8e0db;--rd:#dc2626;--am:#d97706;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e1511;--card:#17211b;--tx:#e8f1ec;--mu:#93a69b;--bd:#2a382f}}
+:root[data-theme="dark"]{--bg:#0e1511;--card:#17211b;--tx:#e8f1ec;--mu:#93a69b;--bd:#2a382f}
+html{color-scheme:light dark;scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:460px;margin:0 auto;padding:12px}
+h1{font-size:18px;margin:4px 0 2px}
+.sub{color:var(--mu);font-size:12px;margin:0 0 10px}
+canvas{width:100%;display:block;border-radius:12px;border:1px solid var(--bd);background:#2f3b33}
+.row{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:10px 0}
+.st{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:7px 8px}
+.st b{display:block;font-size:16px}.st span{font-size:11px;color:var(--mu)}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{font:inherit;font-weight:600;padding:11px 8px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx)}
+button.on{background:var(--ac);border-color:var(--ac);color:#fff}
+button.bad{background:var(--rd);border-color:var(--rd);color:#fff}
+button.go{grid-column:span 2;background:var(--tx);color:var(--bg)}
+#log{margin-top:10px;background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:8px;font:12px/1.5 ui-monospace,Menlo,monospace;min-height:100px;color:var(--mu)}
+#log div:first-child{color:var(--tx)}
+.ft{font-size:11px;color:var(--mu);margin:10px 2px}
+</style>
+</head>
+<body>
+<main>
+<h1>Smart Traffic Signals</h1>
+<p class="sub">Q-learning signals · ambulance preemption · MQTT green corridor · safe-timer fallback</p>
+<canvas id="c" width="360" height="560"></canvas>
+<div class="row">
+<div class="st"><b id="sA">–</b><span>Ambulance time</span></div>
+<div class="st"><b id="sW">–</b><span>Avg wait at red</span></div>
+<div class="st"><b id="sM">Fixed</b><span>Controller</span></div>
+</div>
+<div class="btns">
+<button class="go" id="bT">Train the RL agent</button>
+<button id="bM">Mode: Fixed timer</button>
+<button id="bP" class="on">Preemption: ON</button>
+<button id="bN" class="on">Network: UP</button>
+<button id="bA" class="bad">Send ambulance</button>
+</div>
+<div id="log"></div>
+<p class="ft">How it maps to the video: the RL agent learns when to switch (reward = fewer waiting cars). “CV” detects the ambulance about 200 px before a junction, which interrupts the cycle (OS-style preemption). That junction publishes to the next ones over MQTT so a green corridor opens ahead. If the network is down, every junction falls back to a safe fixed timer.</p>
+</main>
+<script>
+const W=360,H=560,JY=[130,285,440],MX=180,FPS=60;
+const cv=document.getElementById("c"),g=cv.getContext("2d");
+const $=id=>document.getElementById(id);
+let J,M,C,t,sumW,nW,mode="fixed",pre=true,net=true,training=false,trainTicks=0,amb=null,logs=[],ambOn=null,ambOff=null;
+const NT=200000,Q=new Float32Array(4*4*2*2);
+const cols=["#6b7280","#4b6cb7","#2f9e5b","#c9a227","#8a8f98","#7c5cbf"];
+function log(m){logs.unshift((t/FPS).toFixed(0).padStart(3," ")+"s  "+m);logs.length=6;$("log").innerHTML=logs.filter(Boolean).map(s=>"<div>"+s+"</div>").join("")}
+function reset(){J=JY.map((_,i)=>({ph:0,age:i*8*FPS,red:0,tg:0,pre:0,warn:0,last:null,acc:0,n:0}));M=[];C=JY.map(()=>[]);t=0;sumW=0;nW=0;amb=null}
+reset();
+const bk=n=>n==0?0:n<3?1:n<6?2:3;
+function redMain(j){return !(j.ph==0&&j.red==0)}
+function redCross(j){return !(j.ph==1&&j.red==0)}
+function moveLane(L,stops,vmax){
+ for(let i=0;i<L.length;i++){const c=L[i];let al=i?L[i-1].p-16-c.p:1e9;
+  for(const s of stops)if(c.p<s)al=Math.min(al,s-c.p-2);
+  const vm=c.amb?3.4:vmax;
+  c.v=al<1?0:Math.min(vm,al*.3);c.p+=c.v;if(c.v<.2)c.w++}
+}
+function count(L,s){let n=0;for(const c of L)if(c.p<s&&c.p>s-110)n++;return n}
+function begin(j,ph){j.tg=ph;j.red=6}
+function pa(i){const j=J[i];if(!pre||!amb||amb.done)return 0;
+ if(amb.c.p>JY[i]+14){j.pre=0;j.warn=0;return 0}
+ return j.pre||(net&&j.warn)?1:0}
+function jstep(i){
+ const j=J[i],s=JY[i]-18,cs=MX-26;j.age++;
+ if(pre&&amb&&!amb.done&&!j.pre){const d=JY[i]-amb.c.p;
+  if(d>0&&d<210){j.pre=1;log("CV J"+(i+1)+": ambulance detected");
+   if(net)for(let k=i+1;k<3;k++){J[k].warn=1;log("MQTT J"+(i+1)+" → J"+(k+1)+" corridor/amb")}}}
+ const p=pa(i),qm=count(M,s),qc=count(C[i],cs);
+ j.acc+=qm+qc;j.n++;
+ if(j.red>0){if(p)j.tg=0;j.red--;if(!j.red){j.ph=j.tg;j.age=0}return}
+ if(p){if(j.ph!=0)begin(j,0);return}
+ if(!net||mode=="fixed"){if(j.age>=(net?15*FPS:12*FPS))begin(j,1-j.ph);return}
+ if(j.age>=25*FPS){begin(j,1-j.ph);return}
+ if(j.age<10*FPS||t%10)return;
+ const st=(bk(qm)*4+bk(qc))*2+j.ph;
+ if(j.last){const r=-(j.acc/Math.max(1,j.n)),best=Math.max(Q[st*2],Q[st*2+1]),k=j.last.s*2+j.last.a;
+  Q[k]+=.2*(r+.9*best-Q[k])}
+ const eps=training?Math.max(.05,1-trainTicks/NT):0;
+ const a=Math.random()<eps?(Math.random()<.5?0:1):(Q[st*2+1]>Q[st*2]?1:0);
+ j.last={s:st,a};j.acc=0;j.n=0;if(a)begin(j,1-j.ph);
+}
+function step(){
+ t++;
+ const last=M[M.length-1];
+ if((!last||last.p>25)&&Math.random()<.09)M.push({p:-10,v:0,w:0,col:cols[Math.random()*6|0]});
+ C.forEach(L=>{const l=L[L.length-1];if((!l||l.p>25)&&Math.random()<.05)L.push({p:-10,v:0,w:0,col:cols[Math.random()*6|0]})});
+ J.forEach((_,i)=>jstep(i));
+ moveLane(M,JY.map((y,i)=>redMain(J[i])?y-18:null).filter(v=>v!=null),2);
+ C.forEach((L,i)=>moveLane(L,redCross(J[i])?[MX-26]:[],2));
+ while(M.length&&M[0].p>H+20){const c=M.shift();if(c.w>FPS){sumW+=c.w/FPS;nW++}
+  if(c.amb){amb.done=true;const s=(t-amb.t0)/FPS;if(pre)ambOn=s;else ambOff=s;
+   log("Ambulance cleared in "+s.toFixed(1)+"s")}}
+ C.forEach(L=>{while(L.length&&L[0].p>W+20){const c=L.shift();if(c.w>FPS){sumW+=c.w/FPS;nW++}}});
+}
+function spawnAmb(){
+ if(amb&&!amb.done)return;
+ J.forEach(j=>{j.pre=0;j.warn=0});
+ const c={p:-10,v:0,w:0,amb:1};M.push(c);amb={c,t0:t,done:false};
+ log("Ambulance enters, preemption "+(pre?"ON":"OFF"))}
+function draw(){
+ g.fillStyle="#2f3b33";g.fillRect(0,0,W,H);
+ g.fillStyle="#3b3f45";g.fillRect(MX-26,0,52,H);
+ JY.forEach(y=>g.fillRect(0,y-22,W,44));
+ g.fillStyle="#4a4f57";JY.forEach(y=>g.fillRect(MX-26,y-22,52,44));
+ g.strokeStyle="#d7d9dc";g.setLineDash([10,12]);g.lineWidth=2;
+ g.beginPath();g.moveTo(MX,0);g.lineTo(MX,H);JY.forEach(y=>{g.moveTo(0,y);g.lineTo(W,y)});g.stroke();g.setLineDash([]);
+ J.forEach((j,i)=>{const y=JY[i];
+  if(j.pre){g.fillStyle="rgba(34,197,94,.18)";g.fillRect(MX-26,y-210,26,192)}
+  const gm=!redMain(j),gc=!redCross(j);
+  dot(MX-34,y-24,gm?"#22c55e":"#ef4444",j);dot(MX-34,y+24,gc?"#22c55e":"#ef4444",j,1);
+  g.font="bold 11px system-ui";g.fillStyle="#e8f1ec";g.fillText("J"+(i+1),6,y-26);
+  if(!net){tag(MX+34,y-14,"SAFE TIMER","#d97706")}
+  else if(pa(i)){tag(MX+34,y-14,j.warn&&!j.pre?"MQTT CORRIDOR":"PREEMPT","#16a34a")}});
+ M.forEach(c=>car(MX-14,c,0));
+ C.forEach((L,i)=>L.forEach(c=>car(c.p,{p:JY[i]+4},1,c)));
+ g.fillStyle="#e8f1ec";g.font="11px system-ui";
+ g.fillText(mode=="rl"&&net?"RL controller":net?"Fixed timer":"Network down",8,H-8);
+}
+function dot(x,y,col,j,cross){g.fillStyle="#111";g.beginPath();g.arc(x,y,7,0,7);g.fill();
+ g.fillStyle=j.red>0?"#ef4444":col;g.beginPath();g.arc(x,y,5,0,7);g.fill()}
+function tag(x,y,s,col){g.font="bold 9px system-ui";const w=g.measureText(s).width+8;
+ g.fillStyle=col;g.fillRect(x,y-9,w,13);g.fillStyle="#fff";g.fillText(s,x+4,y+1)}
+function car(a,b,cross,cc){
+ const c=cross?cc:b,x=cross?a:a,y=cross?b.p:c.p;
+ g.save();g.translate(cross?c.p:a,cross?JY[C.indexOf(C.find(L=>L.includes(c)))]+4:c.p);
+ if(cross)g.rotate(Math.PI/2);
+ if(c.amb){const on=(t>>3)%2;
+  g.fillStyle=on?"rgba(239,68,68,.4)":"rgba(59,130,246,.4)";g.beginPath();g.arc(0,0,24,0,7);g.fill();
+  g.fillStyle="#fff";g.fillRect(-8,-14,16,28);g.fillStyle="#dc2626";g.fillRect(-8,-1,16,3);
+  g.fillRect(-1.5,5,3,8);g.fillRect(-4.5,7.5,9,3);
+  g.fillStyle="rgba(0,0,0,.45)";g.fillRect(-6,-12,12,5);
+  g.fillStyle=on?"#ff1f1f":"#7f1d1d";g.fillRect(-8,-5,8,5);
+  g.fillStyle=on?"#1e3a8a":"#3b82f6";g.fillRect(0,-5,8,5);
+  g.font="bold 10px system-ui";g.lineWidth=3;g.strokeStyle="#000";g.strokeText("AMBULANCE",14,3);g.fillStyle="#fff";g.fillText("AMBULANCE",14,3)}
+ else{g.fillStyle=c.col;g.fillRect(-6,-10,12,20);g.fillStyle="rgba(0,0,0,.45)";g.fillRect(-4,-6,8,6)}
+ g.restore();
+}
+function ui(){
+ $("sA").textContent=ambOn!=null||ambOff!=null?((ambOn!=null?ambOn.toFixed(0)+"s on":"")+(ambOn!=null&&ambOff!=null?" / ":"")+(ambOff!=null?ambOff.toFixed(0)+"s off":"")):(amb&&!amb.done?(((t-amb.t0)/FPS)|0)+"s…":"–");
+ $("sW").textContent=nW?(sumW/nW).toFixed(1)+"s":"–";
+ $("sM").textContent=!net?"Safe timer":mode=="rl"?"RL":"Fixed";
+}
+function loop(){
+ if(training){
+  for(let k=0;k<2500;k++){step();trainTicks++;if(trainTicks%12000==0){M.length=0;C.forEach(L=>L.length=0)}}
+  $("bT").textContent="Training… "+Math.min(100,(trainTicks/NT*100)|0)+"%";
+  if(trainTicks>=NT){training=false;net=nOld;mode="rl";reset();$("bT").textContent="Retrain the RL agent";
+   $("bM").textContent="Mode: RL agent";$("bM").classList.add("on");syncN();log("Training done, RL agent active")}
+ }else{step()}
+ if(!training)draw();ui();requestAnimationFrame(loop)}
+let nOld=true;
+function syncN(){$("bN").textContent="Network: "+(net?"UP":"DOWN");$("bN").classList.toggle("on",net)}
+$("bT").onclick=()=>{if(training)return;nOld=net;net=true;training=true;trainTicks=0;Q.fill(0);reset();syncN();log("Training Q-learning…")};
+$("bM").onclick=()=>{if(training)return;mode=mode=="rl"?"fixed":"rl";
+ $("bM").textContent="Mode: "+(mode=="rl"?"RL agent":"Fixed timer");$("bM").classList.toggle("on",mode=="rl");
+ if(mode=="rl"&&!trainTicks)log("Tip: train the agent first")};
+$("bP").onclick=()=>{pre=!pre;$("bP").textContent="Preemption: "+(pre?"ON":"OFF");$("bP").classList.toggle("on",pre)};
+$("bN").onclick=()=>{if(training)return;net=!net;syncN();log(net?"Network restored":"Network DOWN: safe timer on all junctions")};
+$("bA").onclick=()=>{if(!training)spawnAmb()};
+log("Press “Send ambulance” with preemption OFF, then ON, and compare.");
+loop();
+</script>
+</body>
+</html>
